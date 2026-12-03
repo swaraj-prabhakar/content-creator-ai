@@ -27,7 +27,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 
 API_VER = "v21.0"
-MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = 8        # runs per reel; the pinger runs every 15 min, so a reel keeps retrying for ~2 h past its slot
 
 
 def _graph(token: str) -> str:
@@ -73,16 +73,23 @@ class Instagram:
         return [m.get("caption") or "" for m in self.call("GET", f"{self.uid}/media", fields="caption", limit=n).get("data", [])]
 
     def upload_reel(self, video_path: str, caption: str, thumb_offset_ms: int = 200) -> str:
-        """Create a resumable REELS container and upload the file. Returns the container id once FINISHED."""
-        c = self.call("POST", f"{self.uid}/media", media_type="REELS", upload_type="resumable", caption=caption,
-                      share_to_feed="true", thumb_offset=str(thumb_offset_ms))
+        """Create a resumable REELS container and upload the file. Returns the container id once FINISHED.
+        rupload sometimes rejects a good file for a while ('ProcessingFailedError', retriable False; 2026-12-03 for
+        ~45 min, the same file went through later), so a failed upload is retried with a FRESH container."""
         size = os.path.getsize(video_path)
         with open(video_path, "rb") as fh:
             data = fh.read()
-        code, j = _req("POST", c["uri"], data=data, timeout=600,
-                       headers={"Authorization": f"OAuth {self.token}", "offset": "0", "file_size": str(size)})
-        if code >= 400 or not (isinstance(j, dict) and j.get("success")):
-            raise IGError(f"upload failed ({code}): {j}")
+        for i, pause in enumerate((60, 120, None)):
+            c = self.call("POST", f"{self.uid}/media", media_type="REELS", upload_type="resumable", caption=caption,
+                          share_to_feed="true", thumb_offset=str(thumb_offset_ms))
+            code, j = _req("POST", c["uri"], data=data, timeout=600,
+                           headers={"Authorization": f"OAuth {self.token}", "offset": "0", "file_size": str(size)})
+            if code < 400 and isinstance(j, dict) and j.get("success"):
+                break
+            if pause is None:
+                raise IGError(f"upload failed ({code}) after {i + 1} containers: {j}")
+            print(f"  upload failed ({code}): {j}; new container in {pause} s")
+            time.sleep(pause)
         for _ in range(120):                                   # up to ~10 min of processing
             st = self.call("GET", c["id"], fields="status_code,status")
             if st.get("status_code") == "FINISHED":
