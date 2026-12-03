@@ -28,6 +28,7 @@ from datetime import datetime, timedelta, timezone
 
 API_VER = "v21.0"
 MAX_ATTEMPTS = 8        # runs per reel; the pinger runs every 15 min, so a reel keeps retrying for ~2 h past its slot
+STALE_H = 3             # a FAILED reel this long past its slot is left alone (reschedule it by hand: status queued)
 
 
 def _graph(token: str) -> str:
@@ -172,14 +173,20 @@ def _utc(s: str) -> datetime:
     return datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(timezone.utc)
 
 
+def _eligible(meta: dict, now: datetime) -> bool:
+    st = meta.get("status")
+    if st == "failed" and _utc(meta["publish_at"]) < now - timedelta(hours=STALE_H):
+        return False
+    return st in ("queued", "failed") and meta.get("attempts", 0) < MAX_ATTEMPTS
+
+
 def run(dry: bool = False, lead_min: int = 20) -> int:
     ig = Instagram(os.environ["IG_USER_ID"].strip(), os.environ["IG_ACCESS_TOKEN"].strip())
     q = Queue(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_TOKEN"])
     me = ig.whoami()                                         # fails loudly (-> email) if the token stopped working
     print(f"Instagram @{me.get('username')} ok ({me.get('media_count')} posts)")
     now = datetime.now(timezone.utc)
-    items = [i for i in q.items() if i["meta"].get("status") in ("queued", "failed")
-             and i["meta"].get("attempts", 0) < MAX_ATTEMPTS]
+    items = [i for i in q.items() if _eligible(i["meta"], now)]
     due = sorted((i for i in items if _utc(i["meta"]["publish_at"]) <= now + timedelta(minutes=lead_min)),
                  key=lambda i: i["meta"]["publish_at"])
     later = [i["meta"]["publish_at"] for i in items if i not in due]
@@ -230,8 +237,8 @@ def run(dry: bool = False, lead_min: int = 20) -> int:
 def next_due() -> datetime | None:
     """publish_at of the earliest reel still waiting."""
     q = Queue(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_TOKEN"])
-    ts = [_utc(i["meta"]["publish_at"]) for i in q.items() if i["meta"].get("status") in ("queued", "failed")
-          and i["meta"].get("attempts", 0) < MAX_ATTEMPTS]
+    now = datetime.now(timezone.utc)
+    ts = [_utc(i["meta"]["publish_at"]) for i in q.items() if _eligible(i["meta"], now)]
     return min(ts) if ts else None
 
 
